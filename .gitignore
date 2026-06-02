@@ -1,0 +1,13 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+
+opendota_bp.db
+*.sqlite
+*.sqlite3
+matchtest.json
+
+data/raw/
+*.log
+
+node_modules/

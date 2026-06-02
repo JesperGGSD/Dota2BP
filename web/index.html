@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>BP 数据知识库</title>
+    <link rel="stylesheet" href="/styles.css">
+  </head>
+  <body>
+    <main class="app">
+      <aside class="sidebar">
+        <div class="brand">
+          <span class="brand-mark">BP</span>
+          <div>
+            <h1>BP 数据知识库</h1>
+          </div>
+        </div>
+
+        <nav class="tabs" aria-label="数据分类">
+          <button class="tab active" data-view="heroes">英雄库</button>
+          <button class="tab" data-view="teams">战队库</button>
+          <button class="tab" data-view="players">战队详情</button>
+          <button class="tab" data-view="matchups">对抗榜</button>
+        </nav>
+
+        <section class="summary" id="summary"></section>
+      </aside>
+
+      <section class="content">
+        <header class="toolbar">
+          <div>
+            <p class="eyebrow" id="viewLabel">英雄库</p>
+            <h2 id="viewTitle">英雄、胜率与定位</h2>
+          </div>
+          <div class="tools">
+            <input id="searchInput" type="search" placeholder="搜索名称、标签">
+            <select id="sortSelect" aria-label="排序">
+              <option value="default">默认排序</option>
+              <option value="win">胜率优先</option>
+              <option value="games">场次优先</option>
+            </select>
+          </div>
+        </header>
+
+        <section class="filters" id="filters"></section>
+        <section class="grid" id="grid"></section>
+        <section class="detail" id="detail"></section>
+      </section>
+    </main>
+
+    <script src="/app.js"></script>
+  </body>
+</html>
