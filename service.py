@@ -13,6 +13,8 @@ import urllib.request
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 
+from bp_winrate_model import DraftWinratePredictor
+
 
 BASE_URL = "https://api.opendota.com/api"
 CDN_BASE = "https://cdn.cloudflare.steamstatic.com"
@@ -21,6 +23,7 @@ WEB_DIR = Path(__file__).resolve().parent / "web"
 RAW_DIR = Path(__file__).resolve().parent / "data" / "raw"
 FAILURES_FILE = RAW_DIR / "failures.jsonl"
 ITEMS_FILE = RAW_DIR / "items.json"
+_DRAFT_WINRATE_PREDICTOR = None
 TEAM_HISTORY_ALIASES = {
     10150413: [8291895],
 }
@@ -170,10 +173,11 @@ CREATE TABLE IF NOT EXISTS hero_counter_matrix (
   hero_id INTEGER NOT NULL,
   opponent_hero_id INTEGER NOT NULL,
   win_rate REAL,
-  counter_delta REAL,
-  games INTEGER NOT NULL,
+  games INTEGER,
+  counter_score REAL,
+  patch TEXT NOT NULL DEFAULT 'all',
   updated_at INTEGER NOT NULL,
-  PRIMARY KEY (hero_id, opponent_hero_id)
+  PRIMARY KEY (hero_id, opponent_hero_id, patch)
 );
 
 CREATE TABLE IF NOT EXISTS hero_synergy_matrix (
@@ -181,9 +185,25 @@ CREATE TABLE IF NOT EXISTS hero_synergy_matrix (
   hero2_id INTEGER NOT NULL,
   win_rate REAL,
   games INTEGER NOT NULL,
+  synergy_score REAL,
   avg_pick_order REAL,
+  patch TEXT NOT NULL DEFAULT 'all',
   updated_at INTEGER NOT NULL,
-  PRIMARY KEY (hero1_id, hero2_id)
+  PRIMARY KEY (hero1_id, hero2_id, patch)
+);
+
+CREATE TABLE IF NOT EXISTS team_hero_pool (
+  team_id INTEGER NOT NULL,
+  hero_id INTEGER NOT NULL,
+  picks INTEGER NOT NULL,
+  wins INTEGER NOT NULL,
+  win_rate REAL,
+  recent_picks INTEGER NOT NULL,
+  recent_win_rate REAL,
+  confidence REAL,
+  patch TEXT NOT NULL DEFAULT 'all',
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (team_id, hero_id, patch)
 );
 
 CREATE TABLE IF NOT EXISTS draft_samples (
@@ -191,8 +211,11 @@ CREATE TABLE IF NOT EXISTS draft_samples (
   radiant_heroes TEXT NOT NULL,
   dire_heroes TEXT NOT NULL,
   radiant_win INTEGER NOT NULL,
+  radiant_team_id INTEGER,
+  dire_team_id INTEGER,
   patch TEXT,
   league_id INTEGER,
+  start_time INTEGER,
   updated_at INTEGER NOT NULL
 );
 
@@ -425,6 +448,68 @@ def connect(db_path):
 
 def init_db(conn):
     conn.executescript(SCHEMA)
+    conn.commit()
+
+
+def recreate_bp_analysis_tables(conn):
+    conn.executescript(
+        """
+        DROP TABLE IF EXISTS draft_samples;
+        DROP TABLE IF EXISTS hero_counter_matrix;
+        DROP TABLE IF EXISTS hero_synergy_matrix;
+        DROP TABLE IF EXISTS team_hero_pool;
+
+        CREATE TABLE draft_samples (
+          match_id INTEGER PRIMARY KEY,
+          radiant_heroes TEXT NOT NULL,
+          dire_heroes TEXT NOT NULL,
+          radiant_win INTEGER NOT NULL,
+          radiant_team_id INTEGER,
+          dire_team_id INTEGER,
+          patch TEXT,
+          league_id INTEGER,
+          start_time INTEGER,
+          updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE hero_counter_matrix (
+          hero_id INTEGER NOT NULL,
+          opponent_hero_id INTEGER NOT NULL,
+          win_rate REAL,
+          games INTEGER,
+          counter_score REAL,
+          patch TEXT NOT NULL DEFAULT 'all',
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (hero_id, opponent_hero_id, patch)
+        );
+
+        CREATE TABLE hero_synergy_matrix (
+          hero1_id INTEGER NOT NULL,
+          hero2_id INTEGER NOT NULL,
+          win_rate REAL,
+          games INTEGER NOT NULL,
+          synergy_score REAL,
+          avg_pick_order REAL,
+          patch TEXT NOT NULL DEFAULT 'all',
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (hero1_id, hero2_id, patch)
+        );
+
+        CREATE TABLE team_hero_pool (
+          team_id INTEGER NOT NULL,
+          hero_id INTEGER NOT NULL,
+          picks INTEGER NOT NULL,
+          wins INTEGER NOT NULL,
+          win_rate REAL,
+          recent_picks INTEGER NOT NULL,
+          recent_win_rate REAL,
+          confidence REAL,
+          patch TEXT NOT NULL DEFAULT 'all',
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (team_id, hero_id, patch)
+        );
+        """
+    )
     conn.commit()
 
 
@@ -1443,12 +1528,15 @@ def match_pick_order_map(match):
 def build_bp_matrices(args):
     conn = connect(args.db)
     init_db(conn)
-    conn.execute("DELETE FROM draft_samples")
-    conn.execute("DELETE FROM hero_counter_matrix")
-    conn.execute("DELETE FROM hero_synergy_matrix")
+    recreate_bp_analysis_tables(conn)
 
     draft_rows = []
     synergy = {}
+    counter = {}
+    hero_totals = {}
+    team_pool = {}
+    max_start_time = 0
+    parsed_matches = []
     timestamp = now()
     for _, match in iter_match_files_newest_first():
         match_id = match.get("match_id")
@@ -1459,63 +1547,98 @@ def build_bp_matrices(args):
         if len(set(radiant_heroes)) != 5 or len(set(dire_heroes)) != 5:
             continue
 
+        patch = str(match.get("patch")) if match.get("patch") is not None else "unknown"
+        patches = [patch, "all"]
+        start_time = match.get("start_time") or 0
+        max_start_time = max(max_start_time, start_time)
+        radiant_team_id = match.get("radiant_team_id")
+        dire_team_id = match.get("dire_team_id")
         radiant_win = 1 if match.get("radiant_win") else 0
         draft_rows.append((
             match_id,
             json_text(radiant_heroes),
             json_text(dire_heroes),
             radiant_win,
-            str(match.get("patch")) if match.get("patch") is not None else None,
+            radiant_team_id,
+            dire_team_id,
+            patch,
             match.get("leagueid"),
+            start_time or None,
             timestamp,
         ))
+        parsed_matches.append((patches, start_time, radiant_team_id, dire_team_id, radiant_heroes, dire_heroes, bool(radiant_win), match_pick_order_map(match)))
 
-        pick_orders = match_pick_order_map(match)
-        for heroes, won in [(radiant_heroes, bool(radiant_win)), (dire_heroes, not bool(radiant_win))]:
-            for index, hero1 in enumerate(sorted(set(heroes))):
-                for hero2 in sorted(set(heroes))[index + 1:]:
-                    key = (hero1, hero2)
-                    item = synergy.setdefault(key, {"games": 0, "wins": 0, "order_total": 0, "order_games": 0})
-                    item["games"] += 1
-                    item["wins"] += 1 if won else 0
-                    orders = [pick_orders.get(hero1), pick_orders.get(hero2)]
-                    orders = [value for value in orders if value is not None]
-                    if orders:
-                        item["order_total"] += max(orders)
-                        item["order_games"] += 1
+    recent_cutoff = max_start_time - 90 * 86400 if max_start_time else 0
+    for patches, start_time, radiant_team_id, dire_team_id, radiant_heroes, dire_heroes, radiant_won, pick_orders in parsed_matches:
+        for patch_key in patches:
+            for heroes, enemy_heroes, team_id, won in [
+                (radiant_heroes, dire_heroes, radiant_team_id, radiant_won),
+                (dire_heroes, radiant_heroes, dire_team_id, not radiant_won),
+            ]:
+                for hero_id in sorted(set(heroes)):
+                    hero_item = hero_totals.setdefault((patch_key, hero_id), {"games": 0, "wins": 0})
+                    hero_item["games"] += 1
+                    hero_item["wins"] += 1 if won else 0
+                    if team_id:
+                        pool_item = team_pool.setdefault((patch_key, team_id, hero_id), {"picks": 0, "wins": 0, "recent_picks": 0, "recent_wins": 0})
+                        pool_item["picks"] += 1
+                        pool_item["wins"] += 1 if won else 0
+                        if start_time >= recent_cutoff:
+                            pool_item["recent_picks"] += 1
+                            pool_item["recent_wins"] += 1 if won else 0
+                    for opponent_hero_id in sorted(set(enemy_heroes)):
+                        item = counter.setdefault((patch_key, hero_id, opponent_hero_id), {"games": 0, "wins": 0})
+                        item["games"] += 1
+                        item["wins"] += 1 if won else 0
+
+                for index, hero1 in enumerate(sorted(set(heroes))):
+                    for hero2 in sorted(set(heroes))[index + 1:]:
+                        key = (patch_key, hero1, hero2)
+                        item = synergy.setdefault(key, {"games": 0, "wins": 0, "order_total": 0, "order_games": 0})
+                        item["games"] += 1
+                        item["wins"] += 1 if won else 0
+                        orders = [pick_orders.get(hero1), pick_orders.get(hero2)]
+                        orders = [value for value in orders if value is not None]
+                        if orders:
+                            item["order_total"] += max(orders)
+                            item["order_games"] += 1
 
     conn.executemany(
         """
         INSERT INTO draft_samples (
-          match_id, radiant_heroes, dire_heroes, radiant_win, patch, league_id, updated_at
+          match_id, radiant_heroes, dire_heroes, radiant_win,
+          radiant_team_id, dire_team_id, patch, league_id, start_time, updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         draft_rows,
     )
-    conn.execute(
+    conn.executemany(
         """
         INSERT INTO hero_counter_matrix (
-          hero_id, opponent_hero_id, win_rate, counter_delta, games, updated_at
+          hero_id, opponent_hero_id, win_rate, games, counter_score, patch, updated_at
         )
-        SELECT
-          hero_id,
-          opponent_hero_id,
-          ROUND(wins * 100.0 / games, 2) AS win_rate,
-          ROUND(wins * 1.0 / games - 0.5, 4) AS counter_delta,
-          games,
-          ? AS updated_at
-        FROM hero_vs_hero
-        WHERE games > 0
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
-        (timestamp,),
+        [
+            (
+                hero_id,
+                opponent_hero_id,
+                percent(item["wins"], item["games"]),
+                item["games"],
+                round((percent(item["wins"], item["games"]) or 50) - (percent(hero_totals.get((patch_key, hero_id), {}).get("wins"), hero_totals.get((patch_key, hero_id), {}).get("games")) or 50), 2),
+                patch_key,
+                timestamp,
+            )
+            for (patch_key, hero_id, opponent_hero_id), item in counter.items()
+        ],
     )
     conn.executemany(
         """
         INSERT INTO hero_synergy_matrix (
-          hero1_id, hero2_id, win_rate, games, avg_pick_order, updated_at
+          hero1_id, hero2_id, win_rate, games, synergy_score, avg_pick_order, patch, updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
         [
             (
@@ -1523,10 +1646,36 @@ def build_bp_matrices(args):
                 hero2,
                 percent(item["wins"], item["games"]),
                 item["games"],
+                round((percent(item["wins"], item["games"]) or 50) - (((percent(hero_totals.get((patch_key, hero1), {}).get("wins"), hero_totals.get((patch_key, hero1), {}).get("games")) or 50) + (percent(hero_totals.get((patch_key, hero2), {}).get("wins"), hero_totals.get((patch_key, hero2), {}).get("games")) or 50)) / 2), 2),
                 round(item["order_total"] / item["order_games"], 1) if item["order_games"] else None,
+                patch_key,
                 timestamp,
             )
-            for (hero1, hero2), item in synergy.items()
+            for (patch_key, hero1, hero2), item in synergy.items()
+        ],
+    )
+    conn.executemany(
+        """
+        INSERT INTO team_hero_pool (
+          team_id, hero_id, picks, wins, win_rate, recent_picks, recent_win_rate,
+          confidence, patch, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            (
+                team_id,
+                hero_id,
+                item["picks"],
+                item["wins"],
+                percent(item["wins"], item["picks"]),
+                item["recent_picks"],
+                percent(item["recent_wins"], item["recent_picks"]),
+                round(min(1.0, item["picks"] / 12.0), 3),
+                patch_key,
+                timestamp,
+            )
+            for (patch_key, team_id, hero_id), item in team_pool.items()
         ],
     )
     conn.commit()
@@ -1534,6 +1683,7 @@ def build_bp_matrices(args):
         "draft_samples": len(draft_rows),
         "hero_counter_matrix": conn.execute("SELECT COUNT(*) FROM hero_counter_matrix").fetchone()[0],
         "hero_synergy_matrix": len(synergy),
+        "team_hero_pool": len(team_pool),
     }
     conn.close()
     print(json.dumps(summary, ensure_ascii=False, indent=2))
@@ -1760,6 +1910,7 @@ def show_counts(args):
         "draft_samples",
         "hero_counter_matrix",
         "hero_synergy_matrix",
+        "team_hero_pool",
         "sync_log",
     ]
     counts = {}
@@ -2640,15 +2791,16 @@ def player_proficiency_score(conn, team_id, hero_id, account_id=None):
     return best
 
 
-def local_matchup_rate(conn, hero_id, opponent_hero_id):
+def local_matchup_rate(conn, hero_id, opponent_hero_id, patch="all"):
     row = conn.execute(
         """
-        SELECT games, win_rate
+        SELECT games, win_rate, counter_score
         FROM hero_counter_matrix
         WHERE hero_id = ?
           AND opponent_hero_id = ?
+          AND patch = ?
         """,
-        (hero_id, opponent_hero_id),
+        (hero_id, opponent_hero_id, patch or "all"),
     ).fetchone()
     if row:
         return {
@@ -2657,6 +2809,7 @@ def local_matchup_rate(conn, hero_id, opponent_hero_id):
             "games": row["games"],
             "wins": None,
             "win_rate": row["win_rate"],
+            "counter_score": row["counter_score"],
         }
 
     row = conn.execute(
@@ -2881,7 +3034,7 @@ def team_combo_matches(conn, team_id, hero1_id, hero2_id, patch=None, league=Non
     }
 
 
-def synergy_rate(conn, team_id, hero_id, ally_hero_id):
+def synergy_rate(conn, team_id, hero_id, ally_hero_id, patch="all"):
     hero1, hero2 = sorted([hero_id, ally_hero_id])
     row = None
     if team_id:
@@ -2907,12 +3060,13 @@ def synergy_rate(conn, team_id, hero_id, ally_hero_id):
 
     row = conn.execute(
         """
-        SELECT games, win_rate, avg_pick_order
+        SELECT games, win_rate, synergy_score, avg_pick_order
         FROM hero_synergy_matrix
         WHERE hero1_id = ?
           AND hero2_id = ?
+          AND patch = ?
         """,
-        (hero1, hero2),
+        (hero1, hero2, patch or "all"),
     ).fetchone()
     if not row:
         return None
@@ -2922,6 +3076,7 @@ def synergy_rate(conn, team_id, hero_id, ally_hero_id):
         "games": row["games"],
         "wins": None,
         "win_rate": row["win_rate"],
+        "synergy_score": row["synergy_score"],
         "avg_pick_order": row["avg_pick_order"],
         "source": "global",
     }
@@ -2988,6 +3143,84 @@ def hero_candidate_ids(conn, excluded=None):
     return [row["hero_id"] for row in rows if row["hero_id"] not in excluded]
 
 
+def hero_roles(conn, hero_id):
+    row = conn.execute("SELECT roles_json FROM heroes WHERE hero_id = ?", (hero_id,)).fetchone()
+    if not row:
+        return []
+    try:
+        return json.loads(row["roles_json"] or "[]")
+    except json.JSONDecodeError:
+        return []
+
+
+def hero_pool_score(conn, team_id, hero_id, patch="all"):
+    if not team_id:
+        return {"score": None, "picks": 0, "win_rate": None, "recent_picks": 0, "recent_win_rate": None, "confidence": 0}
+    row = conn.execute(
+        """
+        SELECT picks, wins, win_rate, recent_picks, recent_win_rate, confidence
+        FROM team_hero_pool
+        WHERE team_id = ?
+          AND hero_id = ?
+          AND patch = ?
+        """,
+        (team_id, hero_id, patch or "all"),
+    ).fetchone()
+    if not row and patch != "all":
+        row = conn.execute(
+            """
+            SELECT picks, wins, win_rate, recent_picks, recent_win_rate, confidence
+            FROM team_hero_pool
+            WHERE team_id = ?
+              AND hero_id = ?
+              AND patch = 'all'
+            """,
+            (team_id, hero_id),
+        ).fetchone()
+    if not row:
+        return {"score": None, "picks": 0, "win_rate": None, "recent_picks": 0, "recent_win_rate": None, "confidence": 0}
+    recent = row["recent_win_rate"] if row["recent_win_rate"] is not None else row["win_rate"]
+    score = adjusted_rate(row["win_rate"], row["picks"])
+    if recent is not None:
+        score = round(score * 0.65 + adjusted_rate(recent, row["recent_picks"]) * 0.35, 2)
+    return {
+        "score": score,
+        "picks": row["picks"],
+        "win_rate": row["win_rate"],
+        "recent_picks": row["recent_picks"],
+        "recent_win_rate": row["recent_win_rate"],
+        "confidence": row["confidence"],
+    }
+
+
+def meta_strength(conn, hero_id):
+    return adjusted_rate(high_bracket_win_rate(conn, hero_id), 50) or 50
+
+
+def role_fit_score(conn, hero_id, ally_hero_ids):
+    owned_roles = set()
+    for ally_id in ally_hero_ids:
+        owned_roles.update(hero_roles(conn, ally_id))
+    roles = set(hero_roles(conn, hero_id))
+    if not roles:
+        return 50
+    needs = {"Disabler", "Initiator", "Support", "Durable", "Nuker", "Pusher"} - owned_roles
+    overlap = len(roles & needs)
+    return clamp(50 + overlap * 8 + (6 if "Carry" not in owned_roles and "Carry" in roles else 0))
+
+
+def flexibility_score(conn, hero_id):
+    roles = hero_roles(conn, hero_id)
+    return clamp(42 + len(roles) * 7)
+
+
+def average_counter_score(items):
+    values = [item.get("counter_score") for item in items if item and item.get("counter_score") is not None]
+    if not values:
+        return None
+    return round(sum(values) / len(values), 2)
+
+
 def weighted_score(components, weights):
     total = 0
     used_weight = 0
@@ -3015,74 +3248,129 @@ def weighted_score(components, weights):
     return round(total / used_weight, 2) if used_weight else None, breakdown
 
 
-def draft_score(conn, team_id, hero_id, ally_hero_ids=None, enemy_hero_ids=None, account_id=None):
+def pick_rule_score(conn, team_id, hero_id, ally_hero_ids=None, enemy_hero_ids=None, patch="all"):
     ally_hero_ids = ally_hero_ids or []
     enemy_hero_ids = enemy_hero_ids or []
     weights = {
-        "proficiency": 0.35,
-        "high_bracket": 0.20,
-        "matchup": 0.25,
-        "laning_10": 0.10,
-        "synergy": 0.10,
+        "meta_strength": 0.20,
+        "team_comfort": 0.20,
+        "synergy": 0.20,
+        "counter_enemy": 0.20,
+        "countered_penalty": 0.15,
+        "role_fit": 0.15,
+        "flexibility": 0.10,
     }
-    if not hero_id:
-        excluded = set(ally_hero_ids + enemy_hero_ids)
-        return draft_recommendations(conn, team_id, ally_hero_ids, enemy_hero_ids, account_id, excluded=excluded)
-
-    proficiency = player_proficiency_score(conn, team_id, hero_id, account_id)
-    high_bracket = high_bracket_win_rate(conn, hero_id)
-
-    matchup_items = [local_matchup_rate(conn, hero_id, enemy_id) for enemy_id in enemy_hero_ids]
-    matchup_items = [item for item in matchup_items if item and item.get("win_rate") is not None]
-    matchup_score = None
-    if matchup_items:
-        matchup_score = round(sum(adjusted_rate(item["win_rate"], item.get("games")) for item in matchup_items) / len(matchup_items), 2)
-
-    lane_map = hero_laning_map(hero_id)
-    lane_items = []
-    for enemy_id in enemy_hero_ids:
-        lane = lane_map.get(enemy_id)
-        if not lane:
-            lane_items.append({"games": 0, "avg_gold_10_delta": None, "score": None})
-            continue
-        avg = round(lane["total"] / lane["games"], 1)
-        lane_items.append({"games": lane["games"], "avg_gold_10_delta": avg, "score": adjusted_rate(round(clamp(50 + avg / 50), 2), lane["games"])})
-    lane_items = [item for item in lane_items if item.get("score") is not None]
-    lane_score = None
-    if lane_items:
-        lane_score = round(sum(item["score"] for item in lane_items) / len(lane_items), 2)
-
-    synergy_items = [synergy_rate(conn, team_id, hero_id, ally_id) for ally_id in ally_hero_ids]
+    team_pool = hero_pool_score(conn, team_id, hero_id, patch)
+    synergy_items = [synergy_rate(conn, team_id, hero_id, ally_id, patch) for ally_id in ally_hero_ids]
     synergy_items = [item for item in synergy_items if item and item.get("win_rate") is not None]
-    synergy_score = None
-    if synergy_items:
-        synergy_score = round(sum(adjusted_rate(item["win_rate"], item.get("games")) for item in synergy_items) / len(synergy_items), 2)
-
+    synergy_values = [50 + (item.get("synergy_score") or 0) for item in synergy_items]
+    counter_items = [local_matchup_rate(conn, hero_id, enemy_id, patch) for enemy_id in enemy_hero_ids]
+    reverse_counter_items = [local_matchup_rate(conn, enemy_id, hero_id, patch) for enemy_id in enemy_hero_ids]
+    counter_score = average_counter_score(counter_items)
+    countered_score = average_counter_score(reverse_counter_items)
     components = {
-        "proficiency": adjusted_rate(proficiency["score"], proficiency.get("samples")),
-        "high_bracket": adjusted_rate(high_bracket, 50),
-        "matchup": matchup_score,
-        "laning_10": lane_score,
-        "synergy": synergy_score,
+        "meta_strength": meta_strength(conn, hero_id),
+        "team_comfort": team_pool["score"] if team_pool["score"] is not None else 44,
+        "synergy": round(sum(synergy_values) / len(synergy_values), 2) if synergy_values else 50,
+        "counter_enemy": 50 + counter_score if counter_score is not None else 50,
+        "countered_penalty": 50 - countered_score if countered_score is not None else 50,
+        "role_fit": role_fit_score(conn, hero_id, ally_hero_ids),
+        "flexibility": flexibility_score(conn, hero_id),
     }
     score, breakdown = weighted_score(components, weights)
+    labels = {
+        "meta_strength": "版本强度",
+        "team_comfort": "队伍熟练度",
+        "synergy": "己方协同",
+        "counter_enemy": "克制敌方",
+        "countered_penalty": "被克制风险",
+        "role_fit": "阵容补位",
+        "flexibility": "摇摆弹性",
+    }
+    for item in breakdown:
+        item["label"] = labels.get(item["key"], item["label"])
 
     return {
         "team_id": team_id,
-        "account_id": account_id,
         "hero_id": hero_id,
         "hero_name": hero_name(conn, hero_id),
+        **hero_display(conn, hero_id),
         "score": score,
         "weights": weights,
         "components": components,
         "breakdown": breakdown,
         "details": {
-            "proficiency": proficiency,
-            "matchups": matchup_items,
-            "laning_10": lane_items,
+            "team_pool": team_pool,
+            "counter_enemy": counter_items,
+            "countered_by_enemy": reverse_counter_items,
             "synergy": synergy_items,
         },
     }
+
+
+def ban_rule_score(conn, own_team_id, opponent_team_id, hero_id, own_picks=None, enemy_picks=None, patch="all"):
+    own_picks = own_picks or []
+    enemy_picks = enemy_picks or []
+    weights = {
+        "opponent_comfort": 0.25,
+        "opponent_recent_pick_rate": 0.15,
+        "synergy_with_enemy": 0.20,
+        "counter_own_picks": 0.20,
+        "meta_strength": 0.15,
+        "own_need": 0.15,
+    }
+    opponent_pool = hero_pool_score(conn, opponent_team_id, hero_id, patch)
+    own_pool = hero_pool_score(conn, own_team_id, hero_id, patch)
+    enemy_synergy = [synergy_rate(conn, opponent_team_id, hero_id, ally_id, patch) for ally_id in enemy_picks]
+    enemy_synergy = [item for item in enemy_synergy if item and item.get("win_rate") is not None]
+    own_counters = [local_matchup_rate(conn, hero_id, own_id, patch) for own_id in own_picks]
+    enemy_synergy_values = [50 + (item.get("synergy_score") or 0) for item in enemy_synergy]
+    counter_own = average_counter_score(own_counters)
+    recent_rate = opponent_pool["recent_win_rate"] if opponent_pool["recent_win_rate"] is not None else opponent_pool["win_rate"]
+    recent_score = adjusted_rate(recent_rate, opponent_pool["recent_picks"]) if recent_rate is not None else None
+    components = {
+        "opponent_comfort": opponent_pool["score"],
+        "opponent_recent_pick_rate": recent_score,
+        "synergy_with_enemy": round(sum(enemy_synergy_values) / len(enemy_synergy_values), 2) if enemy_synergy_values else None,
+        "counter_own_picks": 50 + counter_own if counter_own is not None else None,
+        "meta_strength": meta_strength(conn, hero_id),
+        "own_need": 100 - own_pool["score"] if own_pool["score"] is not None else 50,
+    }
+    score, breakdown = weighted_score(components, weights)
+    labels = {
+        "opponent_comfort": "对手熟练度",
+        "opponent_recent_pick_rate": "对手近期使用",
+        "synergy_with_enemy": "敌方协同",
+        "counter_own_picks": "克制己方",
+        "meta_strength": "版本强度",
+        "own_need": "己方需求惩罚",
+    }
+    for item in breakdown:
+        item["label"] = labels.get(item["key"], item["label"])
+    return {
+        "hero_id": hero_id,
+        "hero_name": hero_name(conn, hero_id),
+        **hero_display(conn, hero_id),
+        "score": score,
+        "weights": weights,
+        "components": components,
+        "breakdown": breakdown,
+        "details": {
+            "opponent_pool": opponent_pool,
+            "own_pool": own_pool,
+            "enemy_synergy": enemy_synergy,
+            "counter_own": own_counters,
+        },
+    }
+
+
+def draft_score(conn, team_id, hero_id, ally_hero_ids=None, enemy_hero_ids=None, account_id=None):
+    ally_hero_ids = ally_hero_ids or []
+    enemy_hero_ids = enemy_hero_ids or []
+    if not hero_id:
+        excluded = set(ally_hero_ids + enemy_hero_ids)
+        return draft_recommendations(conn, team_id, ally_hero_ids, enemy_hero_ids, account_id, excluded=excluded)
+    return pick_rule_score(conn, team_id, hero_id, ally_hero_ids, enemy_hero_ids)
 
 
 def draft_recommendations(conn, team_id, ally_hero_ids=None, enemy_hero_ids=None, account_id=None, excluded=None, limit=12):
@@ -3093,29 +3381,12 @@ def draft_recommendations(conn, team_id, ally_hero_ids=None, enemy_hero_ids=None
     bans = []
 
     for hero_id in hero_candidate_ids(conn, excluded):
-        item = draft_score(conn, team_id, hero_id, ally_hero_ids, enemy_hero_ids, account_id)
+        item = pick_rule_score(conn, team_id, hero_id, ally_hero_ids, enemy_hero_ids)
         if item["score"] is not None:
             picks.append(item)
 
     for hero_id in hero_candidate_ids(conn, excluded):
-        enemy_score = draft_score(conn, None, hero_id, enemy_hero_ids, ally_hero_ids, None)
-        threat = enemy_score["score"]
-        if threat is None:
-            continue
-        counter_items = [local_matchup_rate(conn, hero_id, ally_id) for ally_id in ally_hero_ids]
-        counter_items = [item for item in counter_items if item and item.get("win_rate") is not None]
-        counter_score = round(sum(item["win_rate"] for item in counter_items) / len(counter_items), 2) if counter_items else None
-        ban_value = threat
-        if counter_score is not None:
-            ban_value = round(threat * 0.65 + counter_score * 0.35, 2)
-        bans.append({
-            "hero_id": hero_id,
-            "hero_name": hero_name(conn, hero_id),
-            "score": ban_value,
-            "threat_score": threat,
-            "counter_score": counter_score,
-            "details": enemy_score.get("breakdown", []),
-        })
+        bans.append(ban_rule_score(conn, team_id, None, hero_id, ally_hero_ids, enemy_hero_ids))
 
     picks = sorted(picks, key=lambda item: item["score"], reverse=True)[:limit]
     bans = sorted(bans, key=lambda item: item["score"], reverse=True)[:limit]
@@ -3127,6 +3398,162 @@ def draft_recommendations(conn, team_id, ally_hero_ids=None, enemy_hero_ids=None
         "recommendations": picks,
         "ban_recommendations": bans,
     }
+
+
+BP_TURN_SEQUENCE = (
+    # Current Captain's Mode: 7 bans / 5 picks per team.
+    # First-pick side: bans 3-2-2, picks 1-3-1.
+    # Second-pick side: bans 4-1-2, picks 1-3-1.
+    {"action": "ban", "side": "first"},
+    {"action": "ban", "side": "second"},
+    {"action": "ban", "side": "first"},
+    {"action": "ban", "side": "second"},
+    {"action": "ban", "side": "first"},
+    {"action": "ban", "side": "second"},
+    {"action": "ban", "side": "second"},
+    {"action": "pick", "side": "first"},
+    {"action": "pick", "side": "second"},
+    {"action": "ban", "side": "first"},
+    {"action": "ban", "side": "second"},
+    {"action": "ban", "side": "first"},
+    {"action": "pick", "side": "second"},
+    {"action": "pick", "side": "first"},
+    {"action": "pick", "side": "second"},
+    {"action": "pick", "side": "first"},
+    {"action": "pick", "side": "second"},
+    {"action": "pick", "side": "first"},
+    {"action": "ban", "side": "first"},
+    {"action": "ban", "side": "second"},
+    {"action": "ban", "side": "first"},
+    {"action": "ban", "side": "second"},
+    {"action": "pick", "side": "first"},
+    {"action": "pick", "side": "second"},
+)
+
+BP_ACTION_SEQUENCE = tuple(item["action"] for item in BP_TURN_SEQUENCE)
+
+
+def bp_side_for_turn(turn, first_pick_side):
+    if turn >= len(BP_TURN_SEQUENCE):
+        return None
+    second_pick_side = "dire" if first_pick_side == "radiant" else "radiant"
+    return first_pick_side if BP_TURN_SEQUENCE[turn]["side"] == "first" else second_pick_side
+
+
+def bp_state_from_query(query):
+    current_turn = int((query.get("current_turn") or ["0"])[0])
+    first_pick_side = (query.get("first_pick_side") or ["radiant"])[0]
+    return {
+        "radiant_picks": parse_id_list(query, "radiant_picks"),
+        "dire_picks": parse_id_list(query, "dire_picks"),
+        "bans": parse_id_list(query, "bans"),
+        "current_turn": current_turn,
+        "first_pick_side": first_pick_side,
+        "patch": (query.get("patch") or ["all"])[0] or "all",
+        "radiant_team_id": int((query.get("radiant_team_id") or ["0"])[0]) or None,
+        "dire_team_id": int((query.get("dire_team_id") or ["0"])[0]) or None,
+    }
+
+
+def bp_action_recommendations(conn, state, limit=8):
+    turn = state["current_turn"]
+    action_type = BP_ACTION_SEQUENCE[turn] if turn < len(BP_ACTION_SEQUENCE) else "done"
+    side_to_move = bp_side_for_turn(turn, state["first_pick_side"]) if action_type != "done" else None
+    if action_type == "done":
+        return {"state": state, "action_type": "done", "side_to_move": None, "recommendations": []}
+
+    radiant_picks = state["radiant_picks"]
+    dire_picks = state["dire_picks"]
+    banned = state["bans"]
+    picked = radiant_picks + dire_picks
+    excluded = set(banned + picked)
+    acting_team = state["radiant_team_id"] if side_to_move == "radiant" else state["dire_team_id"]
+    opponent_team = state["dire_team_id"] if side_to_move == "radiant" else state["radiant_team_id"]
+    own_picks = radiant_picks if side_to_move == "radiant" else dire_picks
+    enemy_picks = dire_picks if side_to_move == "radiant" else radiant_picks
+    rows = []
+    for hero_id in hero_candidate_ids(conn, excluded):
+        if action_type == "pick":
+            if len(own_picks) >= 5:
+                continue
+            item = pick_rule_score(conn, acting_team, hero_id, own_picks, enemy_picks, state["patch"])
+        else:
+            item = ban_rule_score(conn, acting_team, opponent_team, hero_id, own_picks, enemy_picks, state["patch"])
+        if item.get("score") is not None:
+            rows.append(item)
+
+    return {
+        "state": state,
+        "action_type": action_type,
+        "side_to_move": side_to_move,
+        "turn_label": f"{turn + 1}/{len(BP_ACTION_SEQUENCE)}",
+        "recommendations": sorted(rows, key=lambda item: item["score"], reverse=True)[:limit],
+    }
+
+
+def normalized_component(value, default=50):
+    if value is None:
+        value = default
+    return (float(value) - 50.0) / 10.0
+
+
+def average_or_default(values, default=50):
+    clean = [float(value) for value in values if value is not None]
+    return sum(clean) / len(clean) if clean else default
+
+
+def lineup_meta_score(conn, hero_ids):
+    return average_or_default([meta_strength(conn, hero_id) for hero_id in hero_ids])
+
+
+def lineup_synergy_score(conn, team_id, hero_ids, patch="all"):
+    values = []
+    for index, hero_id in enumerate(hero_ids):
+        for ally_id in hero_ids[index + 1:]:
+            item = synergy_rate(conn, team_id, hero_id, ally_id, patch)
+            if item and item.get("synergy_score") is not None:
+                values.append(50 + item["synergy_score"])
+            elif item and item.get("win_rate") is not None:
+                values.append(item["win_rate"])
+    return average_or_default(values)
+
+
+def lineup_counter_score(conn, own_hero_ids, enemy_hero_ids, patch="all"):
+    values = []
+    for hero_id in own_hero_ids:
+        for enemy_id in enemy_hero_ids:
+            item = local_matchup_rate(conn, hero_id, enemy_id, patch)
+            if item and item.get("counter_score") is not None:
+                values.append(50 + item["counter_score"])
+            elif item and item.get("win_rate") is not None:
+                values.append(item["win_rate"])
+    return average_or_default(values)
+
+
+def lineup_team_comfort(conn, team_id, hero_ids, patch="all"):
+    return average_or_default([hero_pool_score(conn, team_id, hero_id, patch).get("score") for hero_id in hero_ids])
+
+
+def draft_winrate_predictor():
+    """缓存加载 joblib BP 胜率模型，避免每次 API 请求重复读模型文件。"""
+    global _DRAFT_WINRATE_PREDICTOR
+    if _DRAFT_WINRATE_PREDICTOR is None:
+        _DRAFT_WINRATE_PREDICTOR = DraftWinratePredictor()
+    return _DRAFT_WINRATE_PREDICTOR
+
+
+def draft_winrate_model(conn, state):
+    """基于 artifacts/draft_winrate_model.joblib 做阵容胜率推理。"""
+    predictor = draft_winrate_predictor()
+    payload = predictor.predict(
+        state["radiant_picks"],
+        state["dire_picks"],
+        state["radiant_team_id"],
+        state["dire_team_id"],
+        state["patch"],
+    )
+    payload["state"] = state
+    return payload
 
 
 def hero_matchups(conn, hero_id, min_games=2, limit=30):
@@ -3370,8 +3797,16 @@ def combo_matchup_board(conn, ally_positions=None, enemy_positions=None, limit=2
 
 
 def matchup_board(conn, lane_a_heroes=None, lane_b_heroes=None):
+    lane_combo = lane_combo_matchup(conn, lane_a_heroes, lane_b_heroes)
+    total_games = sum(item["games"] for item in lane_combo)
+    total_wins = sum(item["wins"] for item in lane_combo)
     return {
-        "lane_combo": lane_combo_matchup(conn, lane_a_heroes, lane_b_heroes),
+        "lane_combo": lane_combo,
+        "summary": {
+            "games": total_games,
+            "wins": total_wins,
+            "win_rate": percent(total_wins, total_games),
+        },
     }
 
 
@@ -3514,6 +3949,11 @@ class KnowledgeBaseHandler(BaseHTTPRequestHandler):
                         enemy_hero_ids,
                         int(account_id_value) if account_id_value else None,
                     )
+            elif parsed.path == "/api/bp-recommend":
+                limit = int((query.get("limit") or ["8"])[0])
+                payload = bp_action_recommendations(conn, bp_state_from_query(query), limit)
+            elif parsed.path == "/api/draft-winrate":
+                payload = draft_winrate_model(conn, bp_state_from_query(query))
             else:
                 self.send_json({"error": "not found"}, 404)
                 return

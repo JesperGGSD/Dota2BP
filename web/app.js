@@ -24,6 +24,28 @@ const state = {
   laneB3HeroId: "",
   laneB4HeroId: "",
   matchupBoard: null,
+  bp: {
+    firstPickSide: "radiant",
+    ownSide: "radiant",
+    radiantTeamId: "",
+    direTeamId: "",
+    radiantPicks: [],
+    direPicks: [],
+    bans: [],
+    banRecords: [],
+    currentTurn: 0,
+    recommendation: null,
+    recommendationKey: "",
+    winrate: null,
+    winrateKey: "",
+    winrateLoading: false,
+    history: [],
+    historySavedKey: "",
+    loading: false,
+    started: false,
+    modalOpen: false,
+    heroSearch: "",
+  },
   data: {
     heroes: [],
     teams: [],
@@ -80,7 +102,40 @@ const views = {
     title: "英雄对抗与分路组合",
     search: "搜索英雄",
   },
+  bp: {
+    label: "BP模拟",
+    title: "BP模拟",
+    search: "搜索英雄",
+  },
 };
+
+const BP_TURN_SEQUENCE = [
+  { action: "ban", side: "first" },
+  { action: "ban", side: "second" },
+  { action: "ban", side: "first" },
+  { action: "ban", side: "second" },
+  { action: "ban", side: "first" },
+  { action: "ban", side: "second" },
+  { action: "ban", side: "second" },
+  { action: "pick", side: "first" },
+  { action: "pick", side: "second" },
+  { action: "ban", side: "first" },
+  { action: "ban", side: "second" },
+  { action: "ban", side: "first" },
+  { action: "pick", side: "second" },
+  { action: "pick", side: "first" },
+  { action: "pick", side: "second" },
+  { action: "pick", side: "first" },
+  { action: "pick", side: "second" },
+  { action: "pick", side: "first" },
+  { action: "ban", side: "first" },
+  { action: "ban", side: "second" },
+  { action: "ban", side: "first" },
+  { action: "ban", side: "second" },
+  { action: "pick", side: "first" },
+  { action: "pick", side: "second" },
+];
+const BP_ACTION_SEQUENCE = BP_TURN_SEQUENCE.map((item) => item.action);
 
 const attrGroups = [
   ["str", "力量英雄"],
@@ -104,6 +159,10 @@ const els = {
 function fmt(value, fallback = "-") {
   if (value === null || value === undefined || value === "") return fallback;
   return value;
+}
+
+function attrValue(value) {
+  return String(value || "").replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
 }
 
 function pct(value) {
@@ -152,8 +211,21 @@ async function boot() {
   ]);
   state.data.heroes = heroes;
   state.data.teams = teams;
+  state.bp.history = loadBpHistory();
   renderSummary(summary);
   render();
+}
+
+function loadBpHistory() {
+  try {
+    return JSON.parse(localStorage.getItem("bp_sim_history") || "[]");
+  } catch {
+    return [];
+  }
+}
+
+function saveBpHistory() {
+  localStorage.setItem("bp_sim_history", JSON.stringify(state.bp.history.slice(0, 20)));
 }
 
 function renderSummary(summary) {
@@ -258,6 +330,10 @@ function renderGrid() {
   }
   if (state.view === "matchups") {
     renderMatchupsPage();
+    return;
+  }
+  if (state.view === "bp") {
+    renderBpPage();
     return;
   }
   if (state.view === "review") {
@@ -1239,10 +1315,7 @@ function renderMatchupsPage() {
         <label>3号位<select id="laneB3Hero">${heroOptions(state.laneB3HeroId, "任意英雄")}</select></label>
         <label>4号位<select id="laneB4Hero">${heroOptions(state.laneB4HeroId, "任意英雄")}</select></label>
       </div>
-      <section>
-        <h3>1/5 对 3/4 分路对抗</h3>
-        ${laneComboMatchupTable(state.matchupBoard.lane_combo || [])}
-      </section>
+      ${laneMatchupBoard(state.matchupBoard.lane_combo || [], state.matchupBoard.summary || {})}
     </section>`;
   [
     ["#laneA1Hero", "laneA1HeroId"],
@@ -1293,26 +1366,657 @@ function comboMatchupTable(items) {
     </div>`;
 }
 
-function laneComboMatchupTable(items) {
+function lanePerspective() {
+  const hasSafeLane = Boolean(state.laneA1HeroId || state.laneA5HeroId);
+  const hasOffLane = Boolean(state.laneB3HeroId || state.laneB4HeroId);
+  if (hasOffLane && !hasSafeLane) {
+    return {
+      side: "offlane",
+      title: "3/4 组合对线看板",
+      subjectLabel: "3号位 + 4号位",
+      opponentLabel: "对手 1号位 + 5号位",
+      heroLabels: ["1号位", "5号位"],
+      scoreLabel: "3/4 胜率",
+    };
+  }
+  return {
+    side: "safelane",
+    title: "1/5 组合对线看板",
+    subjectLabel: "1号位 + 5号位",
+    opponentLabel: "对手 3号位 + 4号位",
+    heroLabels: ["3号位", "4号位"],
+    scoreLabel: "1/5 胜率",
+  };
+}
+
+function laneMatchupBoard(items, summary) {
+  const perspective = lanePerspective();
   if (!items.length) return `<div class="empty">比赛中没有对应数据。可以减少已选英雄，先看某一侧组合对所有对线的样本。</div>`;
+  const rows = lanePerspectiveRows(items, perspective);
+  const goodRows = rows.filter((item) => item.score !== null && item.score !== undefined).slice().sort((a, b) => (b.score - a.score) || (b.games - a.games)).slice(0, 6);
+  const badRows = rows.filter((item) => item.score !== null && item.score !== undefined).slice().sort((a, b) => (a.score - b.score) || (b.games - a.games)).slice(0, 6);
+  const heroOne = aggregateLaneHero(rows, 0, perspective.heroLabels[0]).slice(0, 8);
+  const heroTwo = aggregateLaneHero(rows, 1, perspective.heroLabels[1]).slice(0, 8);
+  const displayWinRate = perspective.side === "offlane" && summary.win_rate !== null && summary.win_rate !== undefined
+    ? 100 - summary.win_rate
+    : summary.win_rate;
+  return `
+    <section class="matchup-board">
+      <div class="matchup-summary">
+        <article><strong>${num(summary.games)}</strong><span>样本</span></article>
+        <article><strong>${pct(displayWinRate)}</strong><span>${perspective.scoreLabel}</span></article>
+        <article><strong>${goodRows.length ? pct(goodRows[0].score) : "-"}</strong><span>最佳对线</span></article>
+        <article><strong>${badRows.length ? pct(badRows[0].score) : "-"}</strong><span>风险对线</span></article>
+      </div>
+      <div class="section-title compact">
+        <h3>${perspective.title}</h3>
+      </div>
+      <div class="matchup-columns">
+        ${laneMatchupPanel("好打的对线组合", goodRows, perspective)}
+        ${laneMatchupPanel("不好打的对线组合", badRows, perspective)}
+      </div>
+      <div class="matchup-columns">
+        ${laneHeroPanel(`按${perspective.heroLabels[0]}聚合`, heroOne, perspective)}
+        ${laneHeroPanel(`按${perspective.heroLabels[1]}聚合`, heroTwo, perspective)}
+      </div>
+      <details class="matchup-raw">
+        <summary>全部组合样本</summary>
+        ${laneComboMatchupTable(rows, perspective)}
+      </details>
+    </section>`;
+}
+
+function lanePerspectiveRows(items, perspective) {
+  return items.map((item) => {
+    const subject = perspective.side === "offlane" ? item.lane_b_heroes : item.lane_a_heroes;
+    const opponent = perspective.side === "offlane" ? item.lane_a_heroes : item.lane_b_heroes;
+    const score = item.win_rate === null || item.win_rate === undefined
+      ? null
+      : perspective.side === "offlane" ? 100 - item.win_rate : item.win_rate;
+    return {
+      ...item,
+      subject_heroes: subject,
+      opponent_heroes: opponent,
+      score,
+      perspective_wins: perspective.side === "offlane" ? item.games - item.wins : item.wins,
+    };
+  });
+}
+
+function aggregateLaneHero(rows, heroIndex, label) {
+  const grouped = new Map();
+  rows.forEach((row) => {
+    const hero = row.opponent_heroes[heroIndex];
+    if (!hero) return;
+    const key = hero.hero_id;
+    const item = grouped.get(key) || { hero, label, games: 0, wins: 0 };
+    item.games += row.games || 0;
+    item.wins += row.perspective_wins || 0;
+    grouped.set(key, item);
+  });
+  return [...grouped.values()]
+    .map((item) => ({ ...item, score: item.games ? Math.round((item.wins * 10000) / item.games) / 100 : null }))
+    .sort((a, b) => (b.score - a.score) || (b.games - a.games));
+}
+
+function laneMatchupPanel(title, rows, perspective) {
+  return `
+    <section class="matchup-panel">
+      <h3>${title}</h3>
+      ${rows.length ? rows.map((row) => laneComboCard(row, perspective)).join("") : `<div class="empty">暂无样本。</div>`}
+    </section>`;
+}
+
+function laneHeroPanel(title, rows, perspective) {
+  return `
+    <section class="matchup-panel">
+      <h3>${title}</h3>
+      <div class="lane-hero-grid">
+        ${rows.length ? rows.map((row) => `
+          <article class="lane-hero-card">
+            ${heroAvatar(row.hero, "matchup-hero")}
+            <div>
+              <strong>${row.hero.hero_name}</strong>
+              <span>${row.label}</span>
+            </div>
+            <div class="row-stat"><strong>${pct(row.score)}</strong><span>${num(row.games)} 场</span></div>
+          </article>`).join("") : `<div class="empty">暂无样本。</div>`}
+      </div>
+    </section>`;
+}
+
+function laneComboCard(row, perspective) {
+  return `
+    <article class="matchup-card">
+      <div>
+        <span class="meta">${perspective.subjectLabel}</span>
+        <div class="hero-pair">${row.subject_heroes.map((hero) => heroAvatar(hero, "matchup-hero")).join("")}</div>
+      </div>
+      <div class="matchup-vs">vs</div>
+      <div>
+        <span class="meta">${perspective.opponentLabel}</span>
+        <div class="hero-pair">${row.opponent_heroes.map((hero) => heroAvatar(hero, "matchup-hero")).join("")}</div>
+      </div>
+      <div class="row-stat"><strong>${pct(row.score)}</strong><span>${num(row.games)} 场</span></div>
+    </article>`;
+}
+
+function laneComboMatchupTable(items, perspective = lanePerspective()) {
+  if (!items.length) return `<div class="empty">比赛中没有对应数据。</div>`;
   return `
     <div class="combo-matchup-list">
       ${items.map((item) => `
         <article class="combo-matchup-row lane-combo-row">
           <div>
-            <span class="meta">1号位 + 5号位</span>
-            <div class="hero-pair">${item.lane_a_heroes.map((hero) => heroAvatar(hero)).join("")}</div>
-            <strong>${item.lane_a_heroes.map((hero) => hero.hero_name).join(" + ")}</strong>
+            <span class="meta">${perspective.subjectLabel}</span>
+            <div class="hero-pair">${item.subject_heroes.map((hero) => heroAvatar(hero)).join("")}</div>
           </div>
           <strong>对线</strong>
           <div>
-            <span class="meta">3号位 + 4号位</span>
-            <div class="hero-pair">${item.lane_b_heroes.map((hero) => heroAvatar(hero)).join("")}</div>
-            <strong>${item.lane_b_heroes.map((hero) => hero.hero_name).join(" + ")}</strong>
+            <span class="meta">${perspective.opponentLabel}</span>
+            <div class="hero-pair">${item.opponent_heroes.map((hero) => heroAvatar(hero)).join("")}</div>
           </div>
-          <div class="row-stat"><strong>${pct(item.win_rate)}</strong><span>${num(item.games)} 场</span></div>
+          <div class="row-stat"><strong>${pct(item.score)}</strong><span>${num(item.games)} 场</span></div>
         </article>`).join("")}
     </div>`;
+}
+
+function bpActionType() {
+  return BP_ACTION_SEQUENCE[state.bp.currentTurn] || "done";
+}
+
+function bpSideForTurn() {
+  return bpSideForTurnAt(state.bp.currentTurn);
+}
+
+function bpSideName(side) {
+  return side === "radiant" ? "天辉" : "夜魇";
+}
+
+function bpTeamOptions(selected) {
+  return `<option value="">选择战队</option>${state.data.teams.map((team) => `<option value="${team.team_id}" ${String(selected) === String(team.team_id) ? "selected" : ""}>${fmt(team.name)}</option>`).join("")}`;
+}
+
+function bpUsedHeroes() {
+  return new Set([...state.bp.radiantPicks, ...state.bp.direPicks, ...state.bp.bans].map(String));
+}
+
+function bpTeamName(side) {
+  const teamId = side === "radiant" ? state.bp.radiantTeamId : state.bp.direTeamId;
+  const team = state.data.teams.find((item) => String(item.team_id) === String(teamId));
+  return team ? fmt(team.name) : "未选择战队";
+}
+
+function bpTurnLabel(turn = state.bp.currentTurn) {
+  const action = BP_ACTION_SEQUENCE[turn] || "done";
+  if (action === "done") return "BP 已完成";
+  return `${turn + 1}号位 · ${bpSideName(bpSideForTurnAt(turn))}${action === "pick" ? "选择" : "禁用"}`;
+}
+
+function bpSideForTurnAt(turn) {
+  const item = BP_TURN_SEQUENCE[turn];
+  if (!item) return null;
+  const first = state.bp.firstPickSide;
+  const second = first === "radiant" ? "dire" : "radiant";
+  return item.side === "first" ? first : second;
+}
+
+function bpActionAt(turn) {
+  return BP_ACTION_SEQUENCE[turn] || "done";
+}
+
+function bpBanRecords() {
+  if (state.bp.banRecords.length) return state.bp.banRecords;
+  return state.bp.bans.map((heroId, index) => ({ heroId, side: bpSideForTurnAt(index), turn: index }));
+}
+
+function bpBanSlots(side) {
+  return BP_ACTION_SEQUENCE
+    .map((action, turn) => ({ action, turn, side: bpSideForTurnAt(turn) }))
+    .filter((item) => item.action === "ban" && item.side === side);
+}
+
+function bpPickSlots(side) {
+  return BP_ACTION_SEQUENCE
+    .map((action, turn) => ({ action, turn, side: bpSideForTurnAt(turn) }))
+    .filter((item) => item.action === "pick" && item.side === side);
+}
+
+function bpSlotHero(slot) {
+  if (slot.action === "ban") {
+    const record = bpBanRecords().find((item) => item.turn === slot.turn);
+    return record ? heroById(record.heroId) : null;
+  }
+  const picks = slot.side === "radiant" ? state.bp.radiantPicks : state.bp.direPicks;
+  const index = bpPickSlots(slot.side).findIndex((item) => item.turn === slot.turn);
+  return picks[index] ? heroById(picks[index]) : null;
+}
+
+function bpCanOpenSlot(slot) {
+  return state.bp.started
+    && slot.turn === state.bp.currentTurn
+    && slot.side === state.bp.ownSide
+    && slot.action === bpActionType()
+    && !bpSlotHero(slot);
+}
+
+function bpStartEnabled() {
+  return state.bp.radiantTeamId && state.bp.direTeamId;
+}
+
+function renderBpPage() {
+  const action = bpActionType();
+  const side = action === "done" ? null : bpSideForTurn();
+  const isOwnTurn = action !== "done" && side === state.bp.ownSide;
+  const recommendationKey = bpRecommendationKey();
+  const winrateKey = bpWinrateKey();
+
+  els.grid.innerHTML = `
+    <section class="bp-page">
+      ${bpSetupPanel()}
+
+      ${state.bp.started ? `
+        <div class="bp-status">
+          <article><strong>${action === "done" ? "完成" : action === "pick" ? "选择" : "禁用"}</strong><span>当前动作</span></article>
+          <article><strong>${side ? bpSideName(side) : "-"}</strong><span>行动方</span></article>
+          <article><strong>${state.bp.currentTurn}/${BP_ACTION_SEQUENCE.length}</strong><span>进度</span></article>
+          <article><strong>${isOwnTurn ? "你操作" : action === "done" ? "-" : "电脑"}</strong><span>控制</span></article>
+        </div>
+
+        <div class="bp-next">
+          <strong>${bpTurnLabel()}</strong>
+          <span>${action === "done" ? "整套 BP 已结束" : isOwnTurn ? "点击当前高亮槽位选择英雄" : state.bp.loading ? "电脑正在计算" : "电脑将按规则评分模型自动行动"}</span>
+        </div>
+
+        <div class="bp-board">
+          ${bpSidePanel("天辉", "radiant")}
+          ${bpSidePanel("夜魇", "dire")}
+        </div>
+
+        ${bpWinratePanel()}
+      ` : ""}
+
+      ${bpHistoryPanel()}
+      ${state.bp.modalOpen ? bpHeroModal() : ""}
+    </section>`;
+
+  wireBpControls();
+  if (state.bp.started && action !== "done" && !isOwnTurn && state.bp.recommendationKey !== recommendationKey && !state.bp.loading) {
+    loadBpRecommendation();
+  }
+  if (state.bp.started && state.bp.winrateKey !== winrateKey && !state.bp.winrateLoading) {
+    loadBpWinrate();
+  }
+  if (state.bp.started && action !== "done" && !isOwnTurn && state.bp.recommendation && state.bp.recommendationKey === recommendationKey && !state.bp.loading) {
+    setTimeout(applyOpponentBpAction, 350);
+  }
+}
+
+function bpSetupPanel() {
+  return `
+    <section class="bp-setup ${state.bp.started ? "compact" : ""}">
+      <div class="bp-config">
+        <label>先手
+          <select id="bpFirstPick" ${state.bp.started ? "disabled" : ""}>
+            <option value="radiant" ${state.bp.firstPickSide === "radiant" ? "selected" : ""}>天辉先手</option>
+            <option value="dire" ${state.bp.firstPickSide === "dire" ? "selected" : ""}>夜魇先手</option>
+          </select>
+        </label>
+        <label>己方阵营
+          <select id="bpOwnSide" ${state.bp.started ? "disabled" : ""}>
+            <option value="radiant" ${state.bp.ownSide === "radiant" ? "selected" : ""}>天辉</option>
+            <option value="dire" ${state.bp.ownSide === "dire" ? "selected" : ""}>夜魇</option>
+          </select>
+        </label>
+        <label>天辉战队
+          <select id="bpRadiantTeam" ${state.bp.started ? "disabled" : ""}>${bpTeamOptions(state.bp.radiantTeamId)}</select>
+        </label>
+        <label>夜魇战队
+          <select id="bpDireTeam" ${state.bp.started ? "disabled" : ""}>${bpTeamOptions(state.bp.direTeamId)}</select>
+        </label>
+        ${state.bp.started
+          ? `<button class="secondary-action" id="bpReset">重置</button>`
+          : `<button class="primary-action" id="bpStart" ${bpStartEnabled() ? "" : "disabled"}>开始 BP</button>`}
+      </div>
+    </section>`;
+}
+
+function bpSidePanel(title, side) {
+  return `
+    <section class="bp-side ${side}">
+      <div class="bp-side-head">
+        <div>
+          <h3>${title}</h3>
+          <span>${bpTeamName(side)}</span>
+        </div>
+        <strong>${side === state.bp.ownSide ? "我方" : "电脑"}</strong>
+      </div>
+      <div class="bp-slot-section">
+        <span class="meta">禁用</span>
+        <div class="bp-slots ban-slots">${bpBanSlots(side).map((slot, index) => bpSlotButton(slot, index + 1)).join("")}</div>
+      </div>
+      <div class="bp-slot-section">
+        <span class="meta">选择</span>
+        <div class="bp-slots pick-slots">${bpPickSlots(side).map((slot, index) => bpSlotButton(slot, index + 1)).join("")}</div>
+      </div>
+    </section>`;
+}
+
+function bpSlotButton(slot, number) {
+  const hero = bpSlotHero(slot);
+  const current = slot.turn === state.bp.currentTurn && state.bp.started;
+  const clickable = bpCanOpenSlot(slot);
+  const classes = [
+    "bp-slot",
+    slot.action,
+    current ? "current" : "",
+    clickable ? "clickable" : "",
+    hero ? "filled" : "",
+  ].filter(Boolean).join(" ");
+  return `
+    <button class="${classes}" data-bp-turn="${slot.turn}" ${clickable ? "" : "disabled"}>
+      <span class="bp-slot-no">${number}</span>
+      ${hero ? heroAvatar(hero, "bp-slot-hero") : `<span class="bp-slot-empty">${slot.action === "pick" ? "P" : "B"}</span>`}
+    </button>`;
+}
+
+function heroById(heroId) {
+  return state.data.heroes.find((hero) => String(hero.hero_id) === String(heroId)) || { hero_id: heroId, display_name: `Hero ${heroId}` };
+}
+
+function bpRecommendationKey() {
+  return JSON.stringify({
+    turn: state.bp.currentTurn,
+    first: state.bp.firstPickSide,
+    radiantTeam: state.bp.radiantTeamId,
+    direTeam: state.bp.direTeamId,
+    radiant: state.bp.radiantPicks,
+    dire: state.bp.direPicks,
+    bans: state.bp.bans,
+  });
+}
+
+function bpWinrateKey() {
+  return JSON.stringify({
+    first: state.bp.firstPickSide,
+    radiantTeam: state.bp.radiantTeamId,
+    direTeam: state.bp.direTeamId,
+    radiant: state.bp.radiantPicks,
+    dire: state.bp.direPicks,
+  });
+}
+
+function bpRecommendationParams() {
+  const params = new URLSearchParams();
+  params.set("current_turn", state.bp.currentTurn);
+  params.set("first_pick_side", state.bp.firstPickSide);
+  if (state.bp.radiantTeamId) params.set("radiant_team_id", state.bp.radiantTeamId);
+  if (state.bp.direTeamId) params.set("dire_team_id", state.bp.direTeamId);
+  if (state.bp.radiantPicks.length) params.set("radiant_picks", state.bp.radiantPicks.join(","));
+  if (state.bp.direPicks.length) params.set("dire_picks", state.bp.direPicks.join(","));
+  if (state.bp.bans.length) params.set("bans", state.bp.bans.join(","));
+  params.set("limit", 8);
+  return params;
+}
+
+function bpStateParams() {
+  const params = bpRecommendationParams();
+  params.delete("limit");
+  return params;
+}
+
+async function loadBpRecommendation() {
+  state.bp.loading = true;
+  const key = bpRecommendationKey();
+  renderGrid();
+  state.bp.recommendation = await api(`/api/bp-recommend?${bpRecommendationParams().toString()}`);
+  state.bp.recommendationKey = key;
+  state.bp.loading = false;
+  renderGrid();
+}
+
+async function loadBpWinrate() {
+  state.bp.winrateLoading = true;
+  const key = bpWinrateKey();
+  state.bp.winrate = await api(`/api/draft-winrate?${bpStateParams().toString()}`);
+  state.bp.winrateKey = key;
+  state.bp.winrateLoading = false;
+  maybeSaveBpHistory();
+  renderGrid();
+}
+
+function bpWinratePanel() {
+  const data = state.bp.winrate;
+  if (state.bp.winrateLoading && !data) return `<section class="bp-winrate"><div class="loading-panel compact">正在计算阵容胜率...</div></section>`;
+  if (!data) return `<section class="bp-winrate"><div class="empty">选择英雄后生成阵容胜率。</div></section>`;
+  return `
+    <section class="bp-winrate">
+      <div class="section-title compact">
+        <h3>阵容胜率预测</h3>
+        <span>${state.bp.winrateLoading ? "更新中" : "Joblib 推理模型"}</span>
+      </div>
+      <div class="bp-winrate-bars">
+        ${bpWinrateBar("天辉", data.radiant_winrate, "radiant")}
+        ${bpWinrateBar("夜魇", data.dire_winrate, "dire")}
+      </div>
+      <div class="bp-model-note">
+        <span>置信度：${fmt(data.confidence_label)}</span>
+        <span>原始天辉胜率：${pct(data.raw_radiant_winrate)}</span>
+        <span>校准：0.5 + (p - 0.5) * 0.35</span>
+      </div>
+    </section>`;
+}
+
+function bpWinrateBar(label, value, side) {
+  const width = Math.max(0, Math.min(100, Number(value) || 0));
+  return `
+    <article class="bp-winrate-row ${side}">
+      <div><strong>${label}</strong><span>${pct(value)}</span></div>
+      <div class="bp-winrate-track"><span style="width:${width}%"></span></div>
+    </article>`;
+}
+
+function bpHistoryPanel() {
+  return `
+    <section class="bp-history">
+      <div class="section-title compact">
+        <h3>模拟历史</h3>
+        <span>${state.bp.history.length} 条</span>
+      </div>
+      ${state.bp.history.length ? `
+        <div class="bp-history-list">
+          ${state.bp.history.slice(0, 8).map((item) => bpHistoryRow(item)).join("")}
+        </div>
+      ` : `<div class="empty">完成一局 BP 后会自动记录在这里。</div>`}
+    </section>`;
+}
+
+function bpHistoryRow(item) {
+  return `
+    <article class="bp-history-row">
+      <div>
+        <strong>${fmt(item.radiantTeam)} vs ${fmt(item.direTeam)}</strong>
+        <span>${item.finishedAt} · 天辉 ${pct(item.radiantWinrate)}</span>
+      </div>
+      <div class="bp-history-heroes">
+        ${item.radiantPicks.map((heroId) => heroAvatar(heroById(heroId), "bp-token")).join("")}
+        <span>vs</span>
+        ${item.direPicks.map((heroId) => heroAvatar(heroById(heroId), "bp-token")).join("")}
+      </div>
+    </article>`;
+}
+
+function bpHistoryKey() {
+  return JSON.stringify({
+    radiantTeam: state.bp.radiantTeamId,
+    direTeam: state.bp.direTeamId,
+    radiant: state.bp.radiantPicks,
+    dire: state.bp.direPicks,
+    bans: state.bp.bans,
+  });
+}
+
+function maybeSaveBpHistory() {
+  if (bpActionType() !== "done") return;
+  if (state.bp.radiantPicks.length !== 5 || state.bp.direPicks.length !== 5) return;
+  const key = bpHistoryKey();
+  if (state.bp.historySavedKey === key) return;
+  state.bp.historySavedKey = key;
+  state.bp.history = [{
+    id: Date.now(),
+    finishedAt: new Date().toLocaleString("zh-CN"),
+    radiantTeam: bpTeamName("radiant"),
+    direTeam: bpTeamName("dire"),
+    radiantTeamId: state.bp.radiantTeamId,
+    direTeamId: state.bp.direTeamId,
+    radiantPicks: [...state.bp.radiantPicks],
+    direPicks: [...state.bp.direPicks],
+    bans: [...state.bp.bans],
+    radiantWinrate: state.bp.winrate?.radiant_winrate ?? null,
+  }, ...state.bp.history].slice(0, 20);
+  saveBpHistory();
+}
+
+function bpHeroModal() {
+  const q = state.bp.heroSearch.trim().toLowerCase();
+  const used = bpUsedHeroes();
+  const action = bpActionType();
+  const side = bpSideForTurn();
+  const groups = attrGroups.map(([attr, label]) => {
+    const heroes = state.data.heroes
+      .filter((hero) => hero.primary_attr === attr)
+      .filter((hero) => matches(hero, q));
+    return `
+      <section class="bp-modal-group">
+        <div class="group-header">
+          <h3>${label}</h3>
+          <span>${heroes.length} 个</span>
+        </div>
+        <div class="bp-modal-heroes">
+          ${heroes.map((hero) => {
+            const disabled = used.has(String(hero.hero_id));
+            return `
+              <button class="bp-hero ${disabled ? "disabled" : ""}" data-hero-id="${hero.hero_id}" ${disabled ? "disabled" : ""} title="${hero.display_name}">
+                ${heroAvatar(hero, "bp-hero-avatar")}
+              </button>`;
+          }).join("") || `<div class="empty">没有匹配英雄。</div>`}
+        </div>
+      </section>`;
+  }).join("");
+
+  return `
+    <div class="bp-modal-backdrop">
+      <section class="bp-modal" role="dialog" aria-modal="true">
+        <header class="bp-modal-head">
+          <div>
+            <span class="eyebrow">${bpTurnLabel()}</span>
+            <h3>${bpSideName(side)}${action === "pick" ? "选择英雄" : "禁用英雄"}</h3>
+          </div>
+          <button class="icon-action" id="bpCloseModal" aria-label="关闭">×</button>
+        </header>
+        <input id="bpHeroSearch" class="bp-modal-search" value="${attrValue(state.bp.heroSearch)}" placeholder="搜索英雄名称或别称">
+        <div class="bp-modal-body">${groups}</div>
+      </section>
+    </div>`;
+}
+
+function wireBpControls() {
+  const fields = [
+    ["#bpFirstPick", "firstPickSide"],
+    ["#bpOwnSide", "ownSide"],
+    ["#bpRadiantTeam", "radiantTeamId"],
+    ["#bpDireTeam", "direTeamId"],
+  ];
+  fields.forEach(([selector, key]) => {
+    const el = document.querySelector(selector);
+    if (!el) return;
+    el.addEventListener("change", () => {
+      state.bp[key] = el.value;
+      resetBpDraft(false);
+      renderGrid();
+    });
+  });
+  document.querySelector("#bpStart")?.addEventListener("click", () => {
+    if (!bpStartEnabled()) return;
+    state.bp.started = true;
+    state.bp.modalOpen = false;
+    state.bp.heroSearch = "";
+    renderGrid();
+  });
+  document.querySelector("#bpReset")?.addEventListener("click", () => resetBpDraft(true));
+  document.querySelectorAll("[data-bp-turn]").forEach((button) => {
+    button.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (Number(button.dataset.bpTurn) !== state.bp.currentTurn) return;
+      if (bpSideForTurn() !== state.bp.ownSide) return;
+      state.bp.modalOpen = true;
+      state.bp.heroSearch = "";
+      renderGrid();
+    });
+  });
+  document.querySelector("#bpCloseModal")?.addEventListener("click", () => {
+    state.bp.modalOpen = false;
+    renderGrid();
+  });
+  document.querySelector("#bpHeroSearch")?.addEventListener("input", (event) => {
+    state.bp.heroSearch = event.target.value;
+    renderGrid();
+    requestAnimationFrame(() => document.querySelector("#bpHeroSearch")?.focus());
+  });
+  document.querySelectorAll(".bp-hero:not(.disabled)").forEach((button) => {
+    button.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      applyBpAction(Number(button.dataset.heroId));
+    });
+  });
+}
+
+function resetBpDraft(renderNow = true) {
+  state.bp.radiantPicks = [];
+  state.bp.direPicks = [];
+  state.bp.bans = [];
+  state.bp.banRecords = [];
+  state.bp.currentTurn = 0;
+  state.bp.recommendation = null;
+  state.bp.recommendationKey = "";
+  state.bp.winrate = null;
+  state.bp.winrateKey = "";
+  state.bp.winrateLoading = false;
+  state.bp.historySavedKey = "";
+  state.bp.loading = false;
+  state.bp.started = false;
+  state.bp.modalOpen = false;
+  state.bp.heroSearch = "";
+  if (renderNow) renderGrid();
+}
+
+function applyBpAction(heroId) {
+  const action = bpActionType();
+  const side = bpSideForTurn();
+  if (bpUsedHeroes().has(String(heroId))) return;
+  if (action === "ban") {
+    state.bp.bans.push(heroId);
+    state.bp.banRecords.push({ heroId, side, turn: state.bp.currentTurn });
+  }
+  if (action === "pick") {
+    const target = side === "radiant" ? state.bp.radiantPicks : state.bp.direPicks;
+    if (target.length < 5) target.push(heroId);
+  }
+  state.bp.currentTurn += 1;
+  state.bp.recommendation = null;
+  state.bp.recommendationKey = "";
+  state.bp.modalOpen = false;
+  state.bp.heroSearch = "";
+  renderGrid();
+}
+
+function applyOpponentBpAction() {
+  const action = bpActionType();
+  if (action === "done" || bpSideForTurn() === state.bp.ownSide) return;
+  const best = state.bp.recommendation?.recommendations?.[0];
+  if (best) applyBpAction(best.hero_id);
 }
 
 function pagination(page) {
@@ -1351,6 +2055,7 @@ els.tabs.forEach((tab) => tab.addEventListener("click", () => setView(tab.datase
 els.search.addEventListener("input", renderGrid);
 els.sort.addEventListener("change", renderGrid);
 els.grid.addEventListener("click", (event) => {
+  if (event.target.closest(".bp-page")) return;
   const target = event.target.closest("[data-hero-id]");
   if (!target || !els.grid.contains(target)) return;
   event.preventDefault();

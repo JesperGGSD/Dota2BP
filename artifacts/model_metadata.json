@@ -1,0 +1,18 @@
+{
+  "model_type": "StandardScaler + LogisticRegression",
+  "train_count": 918,
+  "test_count": 230,
+  "metrics": {
+    "accuracy": 0.5608695652173913,
+    "log_loss": 0.6806070173728485,
+    "pred_proba_min": 0.3428621435670681,
+    "pred_proba_max": 0.662803508459576,
+    "pred_proba_mean": 0.5090618783659293,
+    "auc": 0.5820093637270704
+  },
+  "baseline": {
+    "baseline_prob": 0.5021786492374728,
+    "baseline_accuracy": 0.5608695652173913,
+    "baseline_log_loss": 0.6926262165905672
+  }
+}
